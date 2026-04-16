@@ -63,6 +63,10 @@ pub struct HeadersArgs {
     /// Print description only
     #[arg(short, long("desc"))]
     desc_only: bool,
+
+    /// Limit number of records
+    #[arg(short, long)]
+    limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -251,8 +255,7 @@ fn read_lines(path: &str) -> Result<Vec<String>> {
 
 // --------------------------------------------------
 fn filter(args: FilterArgs) -> Result<()> {
-    let mut reader =
-        parse_reader(open(&args.file).map_err(|e| anyhow!("{}: {e}", args.file))?)?;
+    let mut reader = parse_reader(open(&args.file).map_err(|e| anyhow!("{}: {e}", args.file))?)?;
 
     let mut output: Box<dyn Write> = match &args.output {
         Some(out_name) => Box::new(File::create(out_name)?),
@@ -266,16 +269,12 @@ fn filter(args: FilterArgs) -> Result<()> {
     };
     let id_lookup = HashSet::<String>::from_iter(ids);
     let id_filter = |rec: &Fastx| -> bool {
-        id_lookup.is_empty()
-            || id_lookup.contains(rec.head())
-            || id_lookup.contains(rec.des())
+        id_lookup.is_empty() || id_lookup.contains(rec.head()) || id_lookup.contains(rec.des())
     };
-    let max_len_filter = |rec: &Fastx| -> bool {
-        args.max_length == 0 || (rec.seq().len() <= args.max_length)
-    };
-    let min_len_filter = |rec: &Fastx| -> bool {
-        args.min_length == 0 || (rec.seq().len() >= args.min_length)
-    };
+    let max_len_filter =
+        |rec: &Fastx| -> bool { args.max_length == 0 || (rec.seq().len() <= args.max_length) };
+    let min_len_filter =
+        |rec: &Fastx| -> bool { args.min_length == 0 || (rec.seq().len() >= args.min_length) };
     let mut num_taken = 0;
 
     while let Some(rec) = reader.iter_record()? {
@@ -312,8 +311,7 @@ fn filter(args: FilterArgs) -> Result<()> {
 
 // --------------------------------------------------
 fn stats(args: StatsArgs) -> Result<()> {
-    let mut reader =
-        parse_reader(open(&args.file).map_err(|e| anyhow!("{}: {e}", args.file))?)?;
+    let mut reader = parse_reader(open(&args.file).map_err(|e| anyhow!("{}: {e}", args.file))?)?;
     let mut num_by_len: HashMap<usize, usize> = HashMap::new();
     let mut avg: i64 = 0;
     let mut counter = 0;
@@ -424,13 +422,7 @@ fn grep(args: GrepArgs) -> Result<()> {
 
                     if pattern.is_match(&search) ^ args.invert {
                         if rec.is_fasta() {
-                            writeln!(
-                                output,
-                                ">{}{}\n{}",
-                                rec.head(),
-                                rec.des(),
-                                rec.seq()
-                            )?;
+                            writeln!(output, ">{}{}\n{}", rec.head(), rec.des(), rec.seq())?;
                         } else {
                             writeln!(
                                 output,
@@ -456,11 +448,17 @@ fn grep(args: GrepArgs) -> Result<()> {
 
 // --------------------------------------------------
 fn headers(args: HeadersArgs) -> Result<()> {
+    let num_files = args.files.len();
+    let limit = args.limit.unwrap_or(0);
     for filename in &args.files {
+        if num_files > 1 {
+            println!("==> {filename} <==");
+        }
         match open(filename) {
             Err(e) => eprintln!("{filename}: {e}"),
             Ok(file) => {
                 let mut reader = parse_reader(file)?;
+                let mut num = 0;
                 while let Some(rec) = reader.iter_record()? {
                     if args.id_only {
                         println!("{}", rec.head());
@@ -468,6 +466,10 @@ fn headers(args: HeadersArgs) -> Result<()> {
                         println!("{}", rec.des().trim());
                     } else {
                         println!("{}{}", rec.head(), rec.des());
+                    }
+                    num += 1;
+                    if limit > 0 && num == limit {
+                        break;
                     }
                 }
             }
