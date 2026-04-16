@@ -12,9 +12,9 @@ use std::{
 #[command(arg_required_else_help = true, version)]
 pub struct Cli {
     #[command(subcommand)]
-    pub command: Option<Command>,
+    pub command: Command,
 
-    #[arg(short, long, default_value = "false")]
+    #[arg(short, long)]
     pub debug: bool,
 }
 
@@ -116,14 +116,6 @@ pub struct FilterArgs {
 #[derive(Debug, Clone, Parser)]
 #[command(author, version, about)]
 pub struct GrepArgs {
-    ///// Output format
-    //#[arg(
-    //    short('f'),
-    //    long,
-    //    value_name = "OUTFMT",
-    //    value_parser(clap::value_parser!(OutputFormat))
-    //)]
-    //outfmt: Option<OutputFormat>,
     /// Output file
     #[arg(short, long, value_name = "OUTPUT")]
     output: Option<String>,
@@ -136,7 +128,7 @@ pub struct GrepArgs {
         default_value = "head",
         value_parser(clap::value_parser!(GrepRecordPart))
     )]
-    part: Option<GrepRecordPart>,
+    part: GrepRecordPart,
 
     /// Invert match
     #[arg(short('v'), long("invert-match"))]
@@ -180,57 +172,14 @@ impl ValueEnum for GrepRecordPart {
     }
 }
 
-//#[derive(Debug, Eq, PartialEq, Clone)]
-//enum OutputFormat {
-//    Fasta,
-//    Fastq,
-//}
-
-//impl ValueEnum for OutputFormat {
-//    fn value_variants<'a>() -> &'a [Self] {
-//        &[OutputFormat::Fasta, OutputFormat::Fastq]
-//    }
-
-//    fn to_possible_value<'a>(&self) -> Option<PossibleValue> {
-//        Some(match self {
-//            OutputFormat::Fasta => PossibleValue::new("fasta"),
-//            OutputFormat::Fastq => PossibleValue::new("fastq"),
-//        })
-//    }
-//}
-
-// --------------------------------------------------
-//fn main() {
-//    if let Err(e) = run(Cli::parse()) {
-//        eprintln!("{e}");
-//        std::process::exit(1);
-//    }
-//}
-
 // --------------------------------------------------
 pub fn run(args: Cli) -> Result<()> {
-    match &args.command {
-        Some(Command::Count(args)) => {
-            count(args.clone())?;
-            Ok(())
-        }
-        Some(Command::Grep(args)) => {
-            grep(args.clone())?;
-            Ok(())
-        }
-        Some(Command::Headers(args)) => {
-            headers(args.clone())?;
-            Ok(())
-        }
-        Some(Command::Filter(args)) => {
-            filter(args.clone())?;
-            Ok(())
-        }
-        Some(Command::Stats(args)) => {
-            stats(args.clone())?;
-            Ok(())
-        }
-        _ => unreachable!(),
+    match args.command {
+        Command::Count(args) => count(args),
+        Command::Grep(args) => grep(args),
+        Command::Headers(args) => headers(args),
+        Command::Filter(args) => filter(args),
+        Command::Stats(args) => stats(args),
     }
 }
 
@@ -246,16 +195,19 @@ fn open(filename: &str) -> Result<Box<dyn BufRead>> {
 
 // --------------------------------------------------
 fn read_lines(path: &str) -> Result<Vec<String>> {
-    Ok(open(path)?
-        .lines()
-        .map_while(Result::ok)
-        .filter(|line| !line.is_empty())
-        .collect())
+    let mut result = Vec::new();
+    for line in open(path)?.lines() {
+        let line = line?;
+        if !line.is_empty() {
+            result.push(line);
+        }
+    }
+    Ok(result)
 }
 
 // --------------------------------------------------
 fn filter(args: FilterArgs) -> Result<()> {
-    let mut reader = parse_reader(open(&args.file).map_err(|e| anyhow!("{}: {e}", args.file))?)?;
+    let mut reader = parse_reader(open(&args.file)?)?;
 
     let mut output: Box<dyn Write> = match &args.output {
         Some(out_name) => Box::new(File::create(out_name)?),
@@ -267,7 +219,7 @@ fn filter(args: FilterArgs) -> Result<()> {
     } else {
         args.ids
     };
-    let id_lookup = HashSet::<String>::from_iter(ids);
+    let id_lookup: HashSet<String> = ids.into_iter().collect();
     let id_filter = |rec: &Fastx| -> bool {
         id_lookup.is_empty() || id_lookup.contains(rec.head()) || id_lookup.contains(rec.des())
     };
@@ -301,7 +253,7 @@ fn filter(args: FilterArgs) -> Result<()> {
         }
 
         num_taken += 1;
-        if !args.number == 0 || num_taken == args.number {
+        if args.number != 0 && num_taken == args.number {
             break;
         }
     }
@@ -311,36 +263,30 @@ fn filter(args: FilterArgs) -> Result<()> {
 
 // --------------------------------------------------
 fn stats(args: StatsArgs) -> Result<()> {
-    let mut reader = parse_reader(open(&args.file).map_err(|e| anyhow!("{}: {e}", args.file))?)?;
+    let mut reader = parse_reader(open(&args.file)?)?;
     let mut num_by_len: HashMap<usize, usize> = HashMap::new();
-    let mut avg: i64 = 0;
-    let mut counter = 0;
+    let mut avg: f64 = 0.0;
+    let mut counter: f64 = 0.0;
 
     while let Some(rec) = reader.iter_record()? {
         let len = rec.seq().len();
-        println!("= {}\t{len}", rec.head());
 
         // Cf. https://en.wikipedia.org/wiki/Moving_average
-        counter += 1;
-        avg = avg + ((len as i64 - avg) / counter);
+        counter += 1.0;
+        avg += (len as f64 - avg) / counter;
 
-        if let Some(val) = num_by_len.get_mut(&len) {
-            *val += 1;
-        } else {
-            num_by_len.insert(len, 1);
-        }
+        *num_by_len.entry(len).or_insert(0) += 1;
     }
 
     let num_seqs: usize = num_by_len.values().sum();
 
     if num_seqs > 0 {
         let mut lengths: Vec<&usize> = num_by_len.keys().collect();
-        lengths.sort();
-        lengths.reverse();
+        lengths.sort_unstable_by(|a, b| b.cmp(a));
         println!("Num seqs: {num_seqs}");
         println!("Smallest: {:?}", lengths.last().unwrap_or(&&0));
         println!("Largest: {:?}", lengths.first().unwrap_or(&&0));
-        println!("Average: {avg}");
+        println!("Average: {avg:.1}");
 
         // Accumulate the number of sequences by descending
         // order of lengths and stop when we've found the top N
@@ -409,15 +355,11 @@ fn grep(args: GrepArgs) -> Result<()> {
             Err(e) => eprintln!("{filename}: {e}"),
             Ok(file) => {
                 let mut reader = parse_reader(file)?;
-                //let mut outfmt = &args.outfmt;
                 while let Some(rec) = reader.iter_record()? {
                     let search = match &args.part {
-                        Some(GrepRecordPart::Head) => {
-                            format!("{}{}", rec.head(), rec.des())
-                        }
-                        Some(GrepRecordPart::Sequence) => rec.seq().to_string(),
-                        Some(GrepRecordPart::Quality) => rec.qual().to_string(),
-                        _ => unreachable!(),
+                        GrepRecordPart::Head => format!("{}{}", rec.head(), rec.des()),
+                        GrepRecordPart::Sequence => rec.seq().to_string(),
+                        GrepRecordPart::Quality => rec.qual().to_string(),
                     };
 
                     if pattern.is_match(&search) ^ args.invert {
@@ -478,30 +420,3 @@ fn headers(args: HeadersArgs) -> Result<()> {
 
     Ok(())
 }
-
-//fn write_seq(
-//    rec: kseq::Fastx,
-//    output: impl Write,
-//) -> Result<()> {
-//    match format {
-//        Some(OutputFormat::Fasta) => {
-//            writeln!(output, ">{}{}\n{}", rec.head(), rec.des(), rec.seq())?;
-//        }
-//        Some(OutputFormat::Fastq) => {
-//            writeln!(
-//                output,
-//                "@{}{}\n{}\n{}\n{}",
-//                rec.head(),
-//                rec.des(),
-//                rec.seq(),
-//                if rec.sep().is_empty() { "+" } else { rec.sep() },
-//                if rec.qual().is_empty() {
-//                    "-".repeat(rec.seq().len())
-//                } else {
-//                    rec.qual().to_string()
-//                },
-//            )?;
-//        }
-//    }
-//    Ok(())
-//}

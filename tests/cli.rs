@@ -2,21 +2,19 @@ use anyhow::Result;
 use assert_cmd::Command;
 use predicates::prelude::*;
 use pretty_assertions::assert_eq;
-use rand::{distributions::Alphanumeric, Rng};
-use regex::Regex;
+use rand::{distr::Alphanumeric, Rng};
 use std::fs;
 use tempfile::NamedTempFile;
 
 const PRG: &str = "seqr";
 const DFAM: &str = "tests/inputs/dfam.fa";
 const OUT_DFAM_ALU_FA: &str = "tests/outputs/dfam.alu.fa";
-const OUT_DFAM_ALU_FQ: &str = "tests/outputs/dfam.alu.fq";
 const OUT_DFAM_ALU_I_FA: &str = "tests/outputs/dfam.alu.insensitive.fa";
 
 // --------------------------------------------------
 fn gen_nonexistent_file() -> String {
     loop {
-        let filename: String = rand::thread_rng()
+        let filename: String = rand::rng()
             .sample_iter(&Alphanumeric)
             .take(7)
             .map(char::from)
@@ -116,20 +114,6 @@ fn run_outfile(args: &[&str], expected_file: &str) -> Result<()> {
 
 // --------------------------------------------------
 #[test]
-fn grep_dies_bad_outfmt() -> Result<()> {
-    let output = Command::cargo_bin(PRG)?
-        .args(&["grep", "-f", "fastp", "Alu", DFAM])
-        .output()?;
-
-    let stderr = String::from_utf8(output.stderr)?;
-    let re = Regex::new("error: invalid value 'fastp' for '--outfmt")?;
-    assert!(re.is_match(&stderr));
-
-    Ok(())
-}
-
-// --------------------------------------------------
-#[test]
 fn grep_alu_stdout() -> Result<()> {
     run_stdout(&["grep", "Alu", DFAM], OUT_DFAM_ALU_FA)
 }
@@ -138,12 +122,6 @@ fn grep_alu_stdout() -> Result<()> {
 #[test]
 fn grep_alu_insensitive_stdout() -> Result<()> {
     run_stdout(&["grep", "-i", "alu", DFAM], OUT_DFAM_ALU_I_FA)
-}
-
-// --------------------------------------------------
-#[test]
-fn grep_alu_fastq_stdout() -> Result<()> {
-    run_stdout(&["grep", "-f", "fastq", "Alu", DFAM], OUT_DFAM_ALU_FQ)
 }
 
 // --------------------------------------------------
