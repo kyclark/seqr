@@ -86,8 +86,21 @@ Arguments:
 
 Options:
   -t, --top-n <TOP_N>  Report the length reached by the N longest sequences [default: 100]
+  -a, --all            Also print each sequence's ID and length (tab-separated) before the summary
   -h, --help           Print help
 ```
+
+```
+$ seqr stats tests/inputs/dfam.fa
+Num seqs: 1393
+Total residues: 1785272
+Smallest: 34
+Largest: 16306
+Average: 1281.6
+Top 100: 4996
+```
+
+With `-a`, the per-sequence lines are the only ones containing a tab, so `awk -F'\t' 'NF==2'` selects them.
 
 For example, `Top 100: 4996` means the 100 longest sequences are all at least 4996 long.
 With fewer than N sequences, this is the smallest length.

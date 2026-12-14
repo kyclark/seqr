@@ -77,6 +77,10 @@ pub struct StatsArgs {
     #[arg(short, long("top-n"), value_name = "TOP_N", default_value = "100",
           value_parser = clap::value_parser!(u64).range(1..))]
     top_n: u64,
+
+    /// Also print each sequence's ID and length (tab-separated) before the summary
+    #[arg(short, long)]
+    all: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -329,6 +333,7 @@ fn filter(args: FilterArgs) -> Result<()> {
 
 // --------------------------------------------------
 fn stats(args: StatsArgs) -> Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
     let mut num_by_len: HashMap<usize, u64> = HashMap::new();
     let mut total_len: u128 = 0;
 
@@ -336,9 +341,13 @@ fn stats(args: StatsArgs) -> Result<()> {
         let len = rec.seq().len();
         total_len += len as u128;
         *num_by_len.entry(len).or_insert(0) += 1;
+        if args.all {
+            writeln!(out, "{}\t{len}", rec.head())?;
+        }
         Ok(ControlFlow::Continue(()))
     })?;
     if !ok {
+        out.flush()?;
         return Err(InputErrors.into());
     }
 
@@ -364,8 +373,8 @@ fn stats(args: StatsArgs) -> Result<()> {
         }
     }
 
-    let mut out = BufWriter::new(io::stdout().lock());
     writeln!(out, "Num seqs: {num_seqs}")?;
+    writeln!(out, "Total residues: {total_len}")?;
     writeln!(out, "Smallest: {smallest}")?;
     writeln!(out, "Largest: {largest}")?;
     writeln!(out, "Average: {:.1}", total_len as f64 / num_seqs as f64)?;

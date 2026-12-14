@@ -529,7 +529,7 @@ fn stats_lens() -> Result<()> {
     // Lengths: 5, 25, 10, 40, 25
     assert_eq!(
         stdout_of(&["stats", LENS])?,
-        "Num seqs: 5\nSmallest: 5\nLargest: 40\nAverage: 21.0\nTop 100: 5\n"
+        "Num seqs: 5\nTotal residues: 105\nSmallest: 5\nLargest: 40\nAverage: 21.0\nTop 100: 5\n"
     );
     Ok(())
 }
@@ -566,7 +566,7 @@ fn stats_small_file_still_reports_top_n() -> Result<()> {
     // Fewer than 100 sequences used to leave the "Top" line out
     assert_eq!(
         stdout_of(&["stats", ONE])?,
-        "Num seqs: 1\nSmallest: 262\nLargest: 262\nAverage: 262.0\nTop 100: 262\n"
+        "Num seqs: 1\nTotal residues: 262\nSmallest: 262\nLargest: 262\nAverage: 262.0\nTop 100: 262\n"
     );
     Ok(())
 }
@@ -576,7 +576,7 @@ fn stats_dfam() -> Result<()> {
     // Checked independently with awk
     assert_eq!(
         stdout_of(&["stats", DFAM])?,
-        "Num seqs: 1393\nSmallest: 34\nLargest: 16306\nAverage: 1281.6\nTop 100: 4996\n"
+        "Num seqs: 1393\nTotal residues: 1785272\nSmallest: 34\nLargest: 16306\nAverage: 1281.6\nTop 100: 4996\n"
     );
     let out = stdout_of(&["stats", "-t", "10", DFAM])?;
     assert!(out.ends_with("Top 10: 8308\n"), "{out}");
@@ -588,7 +588,7 @@ fn stats_fastq() -> Result<()> {
     // Lengths: 8, 4, 12, 6
     assert_eq!(
         stdout_of(&["stats", READS])?,
-        "Num seqs: 4\nSmallest: 4\nLargest: 12\nAverage: 7.5\nTop 100: 4\n"
+        "Num seqs: 4\nTotal residues: 30\nSmallest: 4\nLargest: 12\nAverage: 7.5\nTop 100: 4\n"
     );
     Ok(())
 }
@@ -1267,4 +1267,99 @@ fn filter_ids_long_flag_still_works() -> Result<()> {
     // `--ids` was the original long name; kept as an alias
     assert_eq!(stdout_of(&["filter", "--ids", "s3", LENS])?, LENS_S3);
     Ok(())
+}
+
+#[test]
+fn stats_total_residues_dfam() -> Result<()> {
+    // Matches `esl-seqstat`: Total # residues: 1785272
+    let out = stdout_of(&["stats", DFAM])?;
+    assert!(out.contains("\nTotal residues: 1785272\n"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn stats_all_lens() -> Result<()> {
+    let summary = stdout_of(&["stats", LENS])?;
+    let expected = format!("s1\t5\ns2\t25\ns3\t10\ns4\t40\ns5\t25\n{summary}");
+    assert_eq!(stdout_of(&["stats", "-a", LENS])?, expected);
+    assert_eq!(stdout_of(&["stats", "--all", LENS])?, expected);
+    Ok(())
+}
+
+#[test]
+fn stats_all_fastq() -> Result<()> {
+    let out = stdout_of(&["stats", "-a", READS])?;
+    assert!(
+        out.starts_with("read1\t8\nread2\t4\nread3\t12\nread4\t6\nNum seqs: 4\n"),
+        "{out}"
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_all_with_top_n() -> Result<()> {
+    let out = stdout_of(&["stats", "-a", "-t", "1", LENS])?;
+    assert!(out.starts_with("s1\t5\n"));
+    assert!(out.ends_with("Top 1: 40\n"));
+    Ok(())
+}
+
+#[test]
+fn stats_all_dfam_lengths() -> Result<()> {
+    // One tab-separated line per sequence; the lengths sum to the total
+    let out = stdout_of(&["stats", "-a", DFAM])?;
+    let per_seq: Vec<&str> = out.lines().filter(|l| l.contains('\t')).collect();
+    assert_eq!(per_seq.len(), 1393);
+    assert_eq!(per_seq[0], "DF000000001.4\t262");
+    assert_eq!(per_seq[1], "DF000000002.4\t311");
+    let total: usize = per_seq
+        .iter()
+        .map(|l| l.split('\t').nth(1).unwrap().parse::<usize>().unwrap())
+        .sum();
+    assert_eq!(total, 1785272);
+    Ok(())
+}
+
+#[test]
+fn stats_all_stdin() -> Result<()> {
+    let input = fs::read_to_string(LENS)?;
+    assert_eq!(
+        stdout_of_stdin(&["stats", "-a"], &input)?,
+        stdout_of(&["stats", "-a", LENS])?
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_all_empty_file_fails() -> Result<()> {
+    cmd()
+        .args(["stats", "-a", EMPTY])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(format!("{EMPTY}: no sequences found\n"));
+    Ok(())
+}
+
+#[test]
+fn stats_all_truncated_shows_no_summary() -> Result<()> {
+    // The complete record before the truncation is listed, but no summary
+    cmd()
+        .args(["stats", "-a", TRUNCATED])
+        .assert()
+        .failure()
+        .stdout("r1\t4\n");
+    Ok(())
+}
+
+#[test]
+fn stats_all_broken_pipe_is_quiet() -> Result<()> {
+    let big = NamedTempFile::new()?;
+    let dfam = fs::read(DFAM)?;
+    let mut data = Vec::new();
+    for _ in 0..10 {
+        data.extend_from_slice(&dfam);
+    }
+    fs::write(big.path(), data)?;
+    assert_quiet_on_broken_pipe(&["stats", "-a", big.path().to_str().unwrap()])
 }
