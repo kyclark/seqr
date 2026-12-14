@@ -1,0 +1,16 @@
+@read1 sample=A lane=1
+ACGTACGT
++
+IIIIIIII
+@read2 sample=B
+GGGG
++read2
+####
+@read3
+ACGTNNACGTAA
++
+IIII####IIII
+@read4 sample=A
+TTTTTT
++
+!!!!!!

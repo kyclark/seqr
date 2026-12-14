@@ -1,133 +1,123 @@
-use anyhow::{anyhow, bail, Result};
-use clap::{builder::PossibleValue, Parser, ValueEnum};
-use kseq::{parse_reader, record::Fastx};
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use kseq::{parse_reader, record::Fastx, Paths};
 use regex::RegexBuilder;
 use std::{
     collections::{HashMap, HashSet},
+    fmt,
     fs::File,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, BufWriter, Write},
+    ops::ControlFlow,
 };
 
 #[derive(Parser, Debug)]
-#[command(arg_required_else_help = true, version)]
+#[command(arg_required_else_help = true, version, about)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
-
-    #[arg(short, long)]
-    pub debug: bool,
 }
 
-#[derive(Parser, Debug)]
+#[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Search for sequences matching a pattern
-    #[clap(alias = "gr")]
+    /// Search for records matching a pattern
+    #[command(alias = "gr")]
     Grep(GrepArgs),
 
-    /// Count
-    #[clap(alias = "co")]
+    /// Count records in each file
+    #[command(alias = "co")]
     Count(CountArgs),
 
-    /// Show headers
-    #[clap(alias = "he")]
+    /// Show record headers
+    #[command(alias = "he")]
     Headers(HeadersArgs),
 
-    /// File statistics
-    #[clap(alias = "st")]
+    /// Show sequence length statistics
+    #[command(alias = "st")]
     Stats(StatsArgs),
 
-    /// Filter
-    #[clap(alias = "fi")]
+    /// Select records by length and/or ID
+    #[command(alias = "fi")]
     Filter(FilterArgs),
 }
 
-#[derive(Debug, Clone, Parser)]
-#[command(author, version, about)]
+#[derive(Debug, Parser)]
 pub struct CountArgs {
     /// Input file(s)
     #[arg(value_name = "FILE", default_value = "-")]
     files: Vec<String>,
 }
 
-#[derive(Debug, Clone, Parser)]
-#[command(author, version, about)]
+#[derive(Debug, Parser)]
 pub struct HeadersArgs {
     /// Input file(s)
     #[arg(value_name = "FILE", default_value = "-")]
     files: Vec<String>,
 
     /// Print ID only
-    #[arg(short, long("id"))]
+    #[arg(short, long("id"), conflicts_with = "desc_only")]
     id_only: bool,
 
     /// Print description only
     #[arg(short, long("desc"))]
     desc_only: bool,
 
-    /// Limit number of records
-    #[arg(short, long)]
+    /// Maximum number of records to show from each file
+    #[arg(short, long, value_name = "NUM",
+          value_parser = clap::value_parser!(u64).range(1..))]
     limit: Option<u64>,
 }
 
-#[derive(Debug, Clone, Parser)]
-#[command(author, version, about)]
+#[derive(Debug, Parser)]
 pub struct StatsArgs {
-    /// Input file(s)
+    /// Input file
     #[arg(value_name = "FILE", default_value = "-")]
     file: String,
 
-    /// Top N by length
-    #[arg(short, long("top-n"), value_name = "TOP_N", default_value = "100")]
-    top_n: usize,
+    /// Report the length reached by the N longest sequences
+    #[arg(short, long("top-n"), value_name = "TOP_N", default_value = "100",
+          value_parser = clap::value_parser!(u64).range(1..))]
+    top_n: u64,
 }
 
-#[derive(Debug, Clone, Parser)]
-#[command(author, version, about)]
+#[derive(Debug, Parser)]
 pub struct FilterArgs {
-    /// Minimum sequence length
+    /// Minimum sequence length (0 = no minimum)
     #[arg(short, long("min-len"), value_name = "LEN", default_value = "0")]
     min_length: usize,
 
-    /// Maximum sequence length
+    /// Maximum sequence length (0 = no maximum)
     #[arg(short('x'), long("max-len"), value_name = "LEN", default_value = "0")]
     max_length: usize,
 
-    /// Maximum number of sequences
+    /// Maximum number of records to output (0 = no limit)
     #[arg(short, long, value_name = "NUM", default_value = "0")]
     number: usize,
 
-    /// Sequence IDs/headers
-    #[arg(short, long, value_name = "IDS", num_args = 0..)]
+    /// Sequence ID or description to keep (repeat for more)
+    #[arg(short, long = "id", alias = "ids", value_name = "ID")]
     ids: Vec<String>,
 
-    /// Sequence IDs/headers from file
-    #[arg(short('f'), long, value_name = "FILE")]
+    /// File of sequence IDs/descriptions to keep, one per line
+    #[arg(short('f'), long, value_name = "FILE", conflicts_with = "ids")]
     ids_from_file: Option<String>,
 
-    /// Output
+    /// Output file
     #[arg(short, long, value_name = "OUT")]
     output: Option<String>,
 
-    /// Input file(s)
+    /// Input file
     #[arg(value_name = "FILE", default_value = "-")]
     file: String,
 }
 
-#[derive(Debug, Clone, Parser)]
-#[command(author, version, about)]
+#[derive(Debug, Parser)]
 pub struct GrepArgs {
     /// Output file
     #[arg(short, long, value_name = "OUTPUT")]
     output: Option<String>,
 
-    /// Search record part
-    #[arg(
-        short,
-        long,
-        value_name = "PART",
-        default_value = "head",
-        value_parser(clap::value_parser!(GrepRecordPart))
-    )]
+    /// Record part to search (FASTA records are skipped for "qual")
+    #[arg(short, long, value_name = "PART", value_enum, default_value_t = GrepRecordPart::Head)]
     part: GrepRecordPart,
 
     /// Invert match
@@ -135,10 +125,10 @@ pub struct GrepArgs {
     invert: bool,
 
     /// Case-insensitive search
-    #[arg(short('i'), long, value_name = "INSENSITIVE")]
+    #[arg(short('i'), long)]
     insensitive: bool,
 
-    /// Pattern
+    /// Regular expression
     #[arg(value_name = "PATTERN")]
     pattern: String,
 
@@ -147,30 +137,28 @@ pub struct GrepArgs {
     files: Vec<String>,
 }
 
-#[derive(Debug, Eq, PartialEq, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum GrepRecordPart {
     Head,
+    #[value(name = "seq")]
     Sequence,
+    #[value(name = "qual")]
     Quality,
 }
 
-impl ValueEnum for GrepRecordPart {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[
-            GrepRecordPart::Head,
-            GrepRecordPart::Sequence,
-            GrepRecordPart::Quality,
-        ]
-    }
+/// Returned when one or more inputs could not be read. Each failure has
+/// already been reported on STDERR, so callers should exit non-zero
+/// without printing anything else.
+#[derive(Debug)]
+pub struct InputErrors;
 
-    fn to_possible_value<'a>(&self) -> Option<PossibleValue> {
-        Some(match self {
-            GrepRecordPart::Head => PossibleValue::new("head"),
-            GrepRecordPart::Sequence => PossibleValue::new("seq"),
-            GrepRecordPart::Quality => PossibleValue::new("qual"),
-        })
+impl fmt::Display for InputErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "one or more inputs could not be read")
     }
 }
+
+impl std::error::Error for InputErrors {}
 
 // --------------------------------------------------
 pub fn run(args: Cli) -> Result<()> {
@@ -188,8 +176,99 @@ fn open(filename: &str) -> Result<Box<dyn BufRead>> {
     match filename {
         "-" => Ok(Box::new(BufReader::new(io::stdin()))),
         _ => Ok(Box::new(BufReader::new(
-            File::open(filename).map_err(|e| anyhow!("{filename}: {e}"))?,
+            File::open(filename).with_context(|| filename.to_string())?,
         ))),
+    }
+}
+
+// --------------------------------------------------
+/// Open a FASTA/FASTQ file (optionally gzipped).
+/// Returns `None` for empty input, which has no records.
+fn open_fastx(filename: &str) -> Result<Option<Paths<'static>>> {
+    let mut reader = open(filename)?;
+    let first = reader
+        .fill_buf()
+        .with_context(|| filename.to_string())?
+        .first()
+        .copied();
+
+    match first {
+        None => Ok(None),
+        // '>' FASTA, '@' FASTQ, 0x1f gzip
+        Some(b'>' | b'@' | 0x1f) => parse_reader(reader)
+            .map(Some)
+            .with_context(|| format!("{filename}: invalid or truncated FASTA/FASTQ")),
+        // Don't let kseq treat it as a file-of-filenames
+        Some(_) => bail!("{filename}: not a FASTA/FASTQ file"),
+    }
+}
+
+// --------------------------------------------------
+/// Call `f` on each record in `filename`.
+/// Read errors are reported on STDERR and return `Ok(false)`;
+/// errors from `f` (e.g., failed writes) are returned as `Err`.
+fn for_each_record<F>(filename: &str, mut f: F) -> Result<bool>
+where
+    F: FnMut(&Fastx) -> Result<ControlFlow<()>>,
+{
+    let mut reader = match open_fastx(filename) {
+        Ok(Some(reader)) => reader,
+        Ok(None) => return Ok(true),
+        Err(e) => {
+            eprintln!("{e:#}");
+            return Ok(false);
+        }
+    };
+
+    loop {
+        match reader.iter_record() {
+            Ok(Some(rec)) => {
+                if f(&rec)?.is_break() {
+                    return Ok(true);
+                }
+            }
+            Ok(None) => return Ok(true),
+            Err(e) => {
+                eprintln!("{filename}: {e}");
+                return Ok(false);
+            }
+        }
+    }
+}
+
+// --------------------------------------------------
+fn finish(all_ok: bool) -> Result<()> {
+    if all_ok {
+        Ok(())
+    } else {
+        Err(InputErrors.into())
+    }
+}
+
+// --------------------------------------------------
+fn create_output(output: &Option<String>) -> Result<Box<dyn Write>> {
+    Ok(match output {
+        Some(name) => Box::new(BufWriter::new(
+            File::create(name).with_context(|| name.to_string())?,
+        )),
+        None => Box::new(BufWriter::new(io::stdout().lock())),
+    })
+}
+
+// --------------------------------------------------
+fn write_record(out: &mut impl Write, rec: &Fastx) -> io::Result<()> {
+    if rec.is_fasta() {
+        writeln!(out, ">{}{}\n{}", rec.head(), rec.des(), rec.seq())
+    } else {
+        writeln!(
+            out,
+            "@{}{}\n{}\n{}\n{}",
+            rec.head(),
+            rec.des(),
+            rec.seq(),
+            rec.sep(),
+            rec.qual()
+        )
     }
 }
 
@@ -197,9 +276,10 @@ fn open(filename: &str) -> Result<Box<dyn BufRead>> {
 fn read_lines(path: &str) -> Result<Vec<String>> {
     let mut result = Vec::new();
     for line in open(path)?.lines() {
-        let line = line?;
+        let line = line.with_context(|| path.to_string())?;
+        let line = line.trim();
         if !line.is_empty() {
-            result.push(line);
+            result.push(line.to_string());
         }
     }
     Ok(result)
@@ -207,135 +287,124 @@ fn read_lines(path: &str) -> Result<Vec<String>> {
 
 // --------------------------------------------------
 fn filter(args: FilterArgs) -> Result<()> {
-    let mut reader = parse_reader(open(&args.file)?)?;
-
-    let mut output: Box<dyn Write> = match &args.output {
-        Some(out_name) => Box::new(File::create(out_name)?),
-        _ => Box::new(io::stdout()),
-    };
-
-    let ids = if let Some(filename) = args.ids_from_file {
-        read_lines(&filename)?
-    } else {
-        args.ids
-    };
-    let id_lookup: HashSet<String> = ids.into_iter().collect();
-    let id_filter = |rec: &Fastx| -> bool {
-        id_lookup.is_empty() || id_lookup.contains(rec.head()) || id_lookup.contains(rec.des())
-    };
-    let max_len_filter =
-        |rec: &Fastx| -> bool { args.max_length == 0 || (rec.seq().len() <= args.max_length) };
-    let min_len_filter =
-        |rec: &Fastx| -> bool { args.min_length == 0 || (rec.seq().len() >= args.min_length) };
-    let mut num_taken = 0;
-
-    while let Some(rec) = reader.iter_record()? {
-        if !max_len_filter(&rec) || !min_len_filter(&rec) || !id_filter(&rec) {
-            continue;
-        }
-
-        if rec.is_fasta() {
-            writeln!(output, ">{}{}\n{}", rec.head(), rec.des(), rec.seq())?;
-        } else {
-            writeln!(
-                output,
-                "@{}{}\n{}\n{}\n{}",
-                rec.head(),
-                rec.des(),
-                rec.seq(),
-                if rec.sep().is_empty() { "+" } else { rec.sep() },
-                if rec.qual().is_empty() {
-                    "-".repeat(rec.seq().len())
-                } else {
-                    rec.qual().to_string()
-                },
-            )?;
-        }
-
-        num_taken += 1;
-        if args.number != 0 && num_taken == args.number {
-            break;
-        }
+    if args.min_length > 0 && args.max_length > 0 && args.min_length > args.max_length {
+        bail!(
+            "--min-len ({}) cannot be greater than --max-len ({})",
+            args.min_length,
+            args.max_length
+        );
     }
 
-    Ok(())
+    let ids = match &args.ids_from_file {
+        Some(filename) => read_lines(filename)?,
+        None => args.ids,
+    };
+    let id_lookup: HashSet<String> = ids.into_iter().collect();
+
+    let keep = |rec: &Fastx| -> bool {
+        let len = rec.seq().len();
+        (args.min_length == 0 || len >= args.min_length)
+            && (args.max_length == 0 || len <= args.max_length)
+            && (id_lookup.is_empty()
+                || id_lookup.contains(rec.head())
+                || id_lookup.contains(rec.des().trim()))
+    };
+
+    let mut output = create_output(&args.output)?;
+    let mut num_taken = 0;
+    let ok = for_each_record(&args.file, |rec| {
+        if keep(rec) {
+            write_record(&mut output, rec)?;
+            num_taken += 1;
+            if num_taken == args.number {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    output.flush()?;
+
+    finish(ok)
 }
 
 // --------------------------------------------------
 fn stats(args: StatsArgs) -> Result<()> {
-    let mut reader = parse_reader(open(&args.file)?)?;
-    let mut num_by_len: HashMap<usize, usize> = HashMap::new();
-    let mut avg: f64 = 0.0;
-    let mut counter: f64 = 0.0;
+    let mut num_by_len: HashMap<usize, u64> = HashMap::new();
+    let mut total_len: u128 = 0;
 
-    while let Some(rec) = reader.iter_record()? {
+    let ok = for_each_record(&args.file, |rec| {
         let len = rec.seq().len();
-
-        // Cf. https://en.wikipedia.org/wiki/Moving_average
-        counter += 1.0;
-        avg += (len as f64 - avg) / counter;
-
+        total_len += len as u128;
         *num_by_len.entry(len).or_insert(0) += 1;
+        Ok(ControlFlow::Continue(()))
+    })?;
+    if !ok {
+        return Err(InputErrors.into());
     }
 
-    let num_seqs: usize = num_by_len.values().sum();
+    let num_seqs: u64 = num_by_len.values().sum();
+    if num_seqs == 0 {
+        bail!("{}: no sequences found", args.file);
+    }
 
-    if num_seqs > 0 {
-        let mut lengths: Vec<&usize> = num_by_len.keys().collect();
-        lengths.sort_unstable_by(|a, b| b.cmp(a));
-        println!("Num seqs: {num_seqs}");
-        println!("Smallest: {:?}", lengths.last().unwrap_or(&&0));
-        println!("Largest: {:?}", lengths.first().unwrap_or(&&0));
-        println!("Average: {avg:.1}");
+    let mut lengths: Vec<usize> = num_by_len.keys().copied().collect();
+    lengths.sort_unstable_by(|a, b| b.cmp(a));
+    let largest = lengths[0];
+    let smallest = lengths[lengths.len() - 1];
 
-        // Accumulate the number of sequences by descending
-        // order of lengths and stop when we've found the top N
-        let mut top_n = 0;
-        for len in lengths {
-            top_n += num_by_len.get(&len).unwrap_or(&0);
-
-            if top_n >= args.top_n {
-                println!("Top {}: {:?}", args.top_n, len);
-                break;
-            }
+    // Walk lengths from longest to shortest until we've seen N sequences.
+    // With fewer than N sequences, all of them are in the top N.
+    let mut seen = 0;
+    let mut top_n_len = smallest;
+    for len in &lengths {
+        seen += num_by_len[len];
+        if seen >= args.top_n {
+            top_n_len = *len;
+            break;
         }
-    } else {
-        bail!("No sequences found!");
     }
+
+    let mut out = BufWriter::new(io::stdout().lock());
+    writeln!(out, "Num seqs: {num_seqs}")?;
+    writeln!(out, "Smallest: {smallest}")?;
+    writeln!(out, "Largest: {largest}")?;
+    writeln!(out, "Average: {:.1}", total_len as f64 / num_seqs as f64)?;
+    writeln!(out, "Top {}: {top_n_len}", args.top_n)?;
+    out.flush()?;
 
     Ok(())
 }
 
 // --------------------------------------------------
 fn count(args: CountArgs) -> Result<()> {
-    let num_files = args.files.len();
+    let mut out = BufWriter::new(io::stdout().lock());
     let mut total = 0;
+    let mut all_ok = true;
 
     for filename in &args.files {
-        match open(filename) {
-            Err(e) => eprintln!("{filename}: {e}"),
-            Ok(file) => {
-                let mut reader = parse_reader(file)?;
-                let mut num = 0;
-                while (reader.iter_record()?).is_some() {
-                    num += 1;
-                }
+        let mut num = 0;
+        let ok = for_each_record(filename, |_| {
+            num += 1;
+            Ok(ControlFlow::Continue(()))
+        })?;
 
-                if filename == "-" {
-                    println!("{num:>10}");
-                } else {
-                    println!("{num:>10} {filename}");
-                }
-                total += num;
+        if ok {
+            if filename == "-" {
+                writeln!(out, "{num:>10}")?;
+            } else {
+                writeln!(out, "{num:>10} {filename}")?;
             }
+            total += num;
         }
+        all_ok &= ok;
     }
 
-    if num_files > 1 {
-        println!("{total:>10}: total");
+    if args.files.len() > 1 {
+        writeln!(out, "{total:>10} total")?;
     }
+    out.flush()?;
 
-    Ok(())
+    finish(all_ok)
 }
 
 // --------------------------------------------------
@@ -345,78 +414,71 @@ fn grep(args: GrepArgs) -> Result<()> {
         .build()
         .map_err(|_| anyhow!(r#"Invalid pattern "{}""#, args.pattern))?;
 
-    let mut output: Box<dyn Write> = match &args.output {
-        Some(out_name) => Box::new(File::create(out_name)?),
-        _ => Box::new(io::stdout()),
-    };
+    let mut output = create_output(&args.output)?;
+    let mut head = String::new();
+    let mut all_ok = true;
 
     for filename in &args.files {
-        match open(filename) {
-            Err(e) => eprintln!("{filename}: {e}"),
-            Ok(file) => {
-                let mut reader = parse_reader(file)?;
-                while let Some(rec) = reader.iter_record()? {
-                    let search = match &args.part {
-                        GrepRecordPart::Head => format!("{}{}", rec.head(), rec.des()),
-                        GrepRecordPart::Sequence => rec.seq().to_string(),
-                        GrepRecordPart::Quality => rec.qual().to_string(),
-                    };
-
-                    if pattern.is_match(&search) ^ args.invert {
-                        if rec.is_fasta() {
-                            writeln!(output, ">{}{}\n{}", rec.head(), rec.des(), rec.seq())?;
-                        } else {
-                            writeln!(
-                                output,
-                                "@{}{}\n{}\n{}\n{}",
-                                rec.head(),
-                                rec.des(),
-                                rec.seq(),
-                                if rec.sep().is_empty() { "+" } else { rec.sep() },
-                                if rec.qual().is_empty() {
-                                    "-".repeat(rec.seq().len())
-                                } else {
-                                    rec.qual().to_string()
-                                },
-                            )?;
-                        }
-                    }
+        all_ok &= for_each_record(filename, |rec| {
+            let search = match args.part {
+                GrepRecordPart::Head => {
+                    head.clear();
+                    head.push_str(rec.head());
+                    head.push_str(rec.des());
+                    head.as_str()
                 }
+                GrepRecordPart::Sequence => rec.seq(),
+                GrepRecordPart::Quality if rec.is_fasta() => {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                GrepRecordPart::Quality => rec.qual(),
+            };
+
+            if pattern.is_match(search) ^ args.invert {
+                write_record(&mut output, rec)?;
             }
-        }
+            Ok(ControlFlow::Continue(()))
+        })?;
     }
-    Ok(())
+    output.flush()?;
+
+    finish(all_ok)
 }
 
 // --------------------------------------------------
 fn headers(args: HeadersArgs) -> Result<()> {
-    let num_files = args.files.len();
-    let limit = args.limit.unwrap_or(0);
-    for filename in &args.files {
-        if num_files > 1 {
-            println!("==> {filename} <==");
-        }
-        match open(filename) {
-            Err(e) => eprintln!("{filename}: {e}"),
-            Ok(file) => {
-                let mut reader = parse_reader(file)?;
-                let mut num = 0;
-                while let Some(rec) = reader.iter_record()? {
-                    if args.id_only {
-                        println!("{}", rec.head());
-                    } else if args.desc_only {
-                        println!("{}", rec.des().trim());
-                    } else {
-                        println!("{}{}", rec.head(), rec.des());
-                    }
-                    num += 1;
-                    if limit > 0 && num == limit {
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let mut out = BufWriter::new(io::stdout().lock());
+    let show_filenames = args.files.len() > 1;
+    let mut all_ok = true;
 
-    Ok(())
+    for filename in &args.files {
+        let mut num = 0;
+        let ok = for_each_record(filename, |rec| {
+            if num == 0 && show_filenames {
+                writeln!(out, "==> {filename} <==")?;
+            }
+            if args.id_only {
+                writeln!(out, "{}", rec.head())?;
+            } else if args.desc_only {
+                writeln!(out, "{}", rec.des().trim())?;
+            } else {
+                writeln!(out, "{}{}", rec.head(), rec.des())?;
+            }
+            num += 1;
+            Ok(if args.limit == Some(num) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
+
+        // An empty file still gets a banner
+        if ok && num == 0 && show_filenames {
+            writeln!(out, "==> {filename} <==")?;
+        }
+        all_ok &= ok;
+    }
+    out.flush()?;
+
+    finish(all_ok)
 }
