@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use kseq::{parse_reader, record::Fastx, Paths};
-use regex::RegexBuilder;
+use regex::bytes::{Regex, RegexBuilder};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -31,7 +31,7 @@ pub enum Command {
     #[command(alias = "he")]
     Headers(HeadersArgs),
 
-    /// Show sequence length statistics
+    /// Show sequence statistics
     #[command(alias = "st")]
     Stats(StatsArgs),
 
@@ -69,9 +69,9 @@ pub struct HeadersArgs {
 
 #[derive(Debug, Parser)]
 pub struct StatsArgs {
-    /// Input file
+    /// Input file(s)
     #[arg(value_name = "FILE", default_value = "-")]
-    file: String,
+    files: Vec<String>,
 
     /// Report the length reached by the N longest sequences
     #[arg(short, long("top-n"), value_name = "TOP_N", default_value = "100",
@@ -79,8 +79,12 @@ pub struct StatsArgs {
     top_n: u64,
 
     /// Also print each sequence's ID and length (tab-separated) before the summary
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with = "tabular")]
     all: bool,
+
+    /// Print one tab-separated row per file, after a header line
+    #[arg(short('T'), long)]
+    tabular: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -109,6 +113,15 @@ pub struct FilterArgs {
     #[arg(short, long, value_name = "OUT")]
     output: Option<String>,
 
+    /// FASTA sequence line width (0 = no wrapping)
+    #[arg(
+        short('w'),
+        long("line-width"),
+        value_name = "WIDTH",
+        default_value = "0"
+    )]
+    line_width: usize,
+
     /// Input file
     #[arg(value_name = "FILE", default_value = "-")]
     file: String,
@@ -120,9 +133,28 @@ pub struct GrepArgs {
     #[arg(short, long, value_name = "OUTPUT")]
     output: Option<String>,
 
-    /// Record part to search (FASTA records are skipped for "qual")
-    #[arg(short, long, value_name = "PART", value_enum, default_value_t = GrepRecordPart::Head)]
-    part: GrepRecordPart,
+    /// Record part to search [default: head, or seq with -b/-d]
+    /// (FASTA records are skipped for "qual")
+    #[arg(short, long, value_name = "PART", value_enum)]
+    part: Option<GrepRecordPart>,
+
+    /// Also search the reverse complement of each sequence
+    #[arg(short('b'), long("both-strands"))]
+    both_strands: bool,
+
+    /// PATTERN is a sequence with IUPAC codes (e.g., TNT matches TAT, TCT,
+    /// TGT and TTT), not a regular expression
+    #[arg(short('d'), long)]
+    degenerate: bool,
+
+    /// FASTA sequence line width (0 = no wrapping)
+    #[arg(
+        short('w'),
+        long("line-width"),
+        value_name = "WIDTH",
+        default_value = "0"
+    )]
+    line_width: usize,
 
     /// Invert match
     #[arg(short('v'), long("invert-match"))]
@@ -260,9 +292,24 @@ fn create_output(output: &Option<String>) -> Result<Box<dyn Write>> {
 }
 
 // --------------------------------------------------
-fn write_record(out: &mut impl Write, rec: &Fastx) -> io::Result<()> {
+fn write_record(
+    out: &mut impl Write,
+    rec: &Fastx,
+    line_width: usize,
+) -> io::Result<()> {
     if rec.is_fasta() {
-        writeln!(out, ">{}{}\n{}", rec.head(), rec.des(), rec.seq())
+        writeln!(out, ">{}{}", rec.head(), rec.des())?;
+        let seq = rec.seq().as_bytes();
+        if line_width == 0 || seq.is_empty() {
+            out.write_all(seq)?;
+            out.write_all(b"\n")
+        } else {
+            for line in seq.chunks(line_width) {
+                out.write_all(line)?;
+                out.write_all(b"\n")?;
+            }
+            Ok(())
+        }
     } else {
         writeln!(
             out,
@@ -318,7 +365,7 @@ fn filter(args: FilterArgs) -> Result<()> {
     let mut num_taken = 0;
     let ok = for_each_record(&args.file, |rec| {
         if keep(rec) {
-            write_record(&mut output, rec)?;
+            write_record(&mut output, rec, args.line_width)?;
             num_taken += 1;
             if num_taken == args.number {
                 return Ok(ControlFlow::Break(()));
@@ -332,56 +379,258 @@ fn filter(args: FilterArgs) -> Result<()> {
 }
 
 // --------------------------------------------------
+/// Running totals for one input file
+struct SeqStats {
+    format: &'static str,
+    num_by_len: HashMap<usize, u64>,
+    total_len: u64,
+    /// How many times each byte value appears in the sequences.
+    /// Four tables, filled in turn, let the CPU update them in parallel.
+    byte_counts: [[u64; 256]; 4],
+}
+
+impl Default for SeqStats {
+    fn default() -> Self {
+        SeqStats {
+            format: "",
+            num_by_len: HashMap::new(),
+            total_len: 0,
+            byte_counts: [[0; 256]; 4],
+        }
+    }
+}
+
+impl SeqStats {
+    fn add(&mut self, rec: &Fastx) {
+        if self.format.is_empty() {
+            self.format = if rec.is_fasta() { "FASTA" } else { "FASTQ" };
+        }
+        let seq = rec.seq().as_bytes();
+        self.total_len += seq.len() as u64;
+        *self.num_by_len.entry(seq.len()).or_insert(0) += 1;
+        let [c0, c1, c2, c3] = &mut self.byte_counts;
+        let (chunks, rest) = seq.as_chunks::<4>();
+        for &[a, b, c, d] in chunks {
+            c0[a as usize] += 1;
+            c1[b as usize] += 1;
+            c2[c as usize] += 1;
+            c3[d as usize] += 1;
+        }
+        for &b in rest {
+            c0[b as usize] += 1;
+        }
+    }
+
+    /// Total occurrences of any of `bytes`
+    fn count_of(&self, bytes: &[u8]) -> u64 {
+        bytes
+            .iter()
+            .map(|&b| self.byte_counts.iter().map(|t| t[b as usize]).sum::<u64>())
+            .sum()
+    }
+
+    /// `None` when there were no sequences
+    fn summarize(&self, top_n: u64) -> Option<Summary> {
+        let num_seqs: u64 = self.num_by_len.values().sum();
+        if num_seqs == 0 {
+            return None;
+        }
+
+        // (length, count), shortest first
+        let mut counts: Vec<(usize, u64)> =
+            self.num_by_len.iter().map(|(&l, &c)| (l, c)).collect();
+        counts.sort_unstable();
+
+        // The k-th shortest length (0-based)
+        let nth = |k: u64| -> u64 {
+            let mut seen = 0;
+            for &(len, count) in &counts {
+                seen += count;
+                if k < seen {
+                    return len as u64;
+                }
+            }
+            unreachable!("k < num_seqs")
+        };
+        // Twice the median of the k-th through (end - 1)-th lengths,
+        // doubled so that a half (x.5) stays exact
+        let median_x2 = |start: u64, end: u64| -> u64 {
+            let size = end - start;
+            let mid = start + size / 2;
+            if size % 2 == 1 {
+                2 * nth(mid)
+            } else {
+                nth(mid - 1) + nth(mid)
+            }
+        };
+
+        // Quartiles as seqkit computes them: Q1 and Q3 are the medians
+        // of the lower and upper halves, each including the middle
+        // value when the count is odd
+        let q1_x2 = median_x2(0, num_seqs.div_ceil(2));
+        let q2_x2 = median_x2(0, num_seqs);
+        let q3_x2 = median_x2(num_seqs / 2, num_seqs);
+
+        // Longest first for N50 and top N
+        let mut seen = 0;
+        let mut covered = 0;
+        let mut n50 = None;
+        let mut top_n_len = None;
+        for &(len, count) in counts.iter().rev() {
+            // N50: the length at which the longest sequences
+            // first cover at least half of all residues
+            if n50.is_none() && len > 0 {
+                let needed = self.total_len.saturating_sub(2 * covered);
+                let k = needed.div_ceil(2 * len as u64);
+                if k <= count {
+                    n50 = Some((len, seen + k.max(1)));
+                }
+            }
+            seen += count;
+            covered += len as u64 * count;
+            if top_n_len.is_none() && seen >= top_n {
+                top_n_len = Some(len);
+            }
+        }
+        let (min_len, max_len) = (counts[0].0, counts[counts.len() - 1].0);
+        let (n50, n50_num) = n50.unwrap_or((0, num_seqs));
+
+        Some(Summary {
+            format: self.format,
+            num_seqs,
+            total_len: self.total_len,
+            min_len,
+            max_len,
+            avg_len: self.total_len as f64 / num_seqs as f64,
+            quartiles: [q1_x2, q2_x2, q3_x2].map(Half),
+            n50,
+            n50_num,
+            gc_pct: if self.total_len == 0 {
+                0.0
+            } else {
+                100.0 * self.count_of(b"GgCc") as f64 / self.total_len as f64
+            },
+            n: self.count_of(b"Nn"),
+            gaps: self.count_of(b"-. "),
+            top_n_len: top_n_len.unwrap_or(min_len),
+        })
+    }
+}
+
+/// A value stored doubled, printed as "7" or "7.5"
+#[derive(Debug, Clone, Copy)]
+struct Half(u64);
+
+impl fmt::Display for Half {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_multiple_of(2) {
+            write!(f, "{}", self.0 / 2)
+        } else {
+            write!(f, "{}.5", self.0 / 2)
+        }
+    }
+}
+
+struct Summary {
+    format: &'static str,
+    num_seqs: u64,
+    total_len: u64,
+    min_len: usize,
+    max_len: usize,
+    avg_len: f64,
+    quartiles: [Half; 3],
+    n50: usize,
+    n50_num: u64,
+    gc_pct: f64,
+    n: u64,
+    gaps: u64,
+    top_n_len: usize,
+}
+
+// --------------------------------------------------
 fn stats(args: StatsArgs) -> Result<()> {
     let mut out = BufWriter::new(io::stdout().lock());
-    let mut num_by_len: HashMap<usize, u64> = HashMap::new();
-    let mut total_len: u128 = 0;
+    let show_filenames = args.files.len() > 1 && !args.tabular;
+    let mut all_ok = true;
 
-    let ok = for_each_record(&args.file, |rec| {
-        let len = rec.seq().len();
-        total_len += len as u128;
-        *num_by_len.entry(len).or_insert(0) += 1;
-        if args.all {
-            writeln!(out, "{}\t{len}", rec.head())?;
+    if args.tabular {
+        writeln!(
+            out,
+            "file\tformat\tnum_seqs\tsum_len\tmin_len\tavg_len\tmax_len\t\
+             Q1\tQ2\tQ3\tsum_gap\tN50\tN50_num\tGC(%)\tsum_n\ttop_{}",
+            args.top_n
+        )?;
+    }
+
+    for filename in &args.files {
+        let mut seq_stats = SeqStats::default();
+        let mut banner_shown = false;
+        let mut banner = |out: &mut BufWriter<_>| -> io::Result<()> {
+            if show_filenames && !banner_shown {
+                banner_shown = true;
+                writeln!(out, "==> {filename} <==")?;
+            }
+            Ok(())
+        };
+
+        let ok = for_each_record(filename, |rec| {
+            seq_stats.add(rec);
+            if args.all {
+                banner(&mut out)?;
+                writeln!(out, "{}\t{}", rec.head(), rec.seq().len())?;
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        if !ok {
+            all_ok = false;
+            continue;
         }
-        Ok(ControlFlow::Continue(()))
-    })?;
-    if !ok {
-        out.flush()?;
-        return Err(InputErrors.into());
-    }
 
-    let num_seqs: u64 = num_by_len.values().sum();
-    if num_seqs == 0 {
-        bail!("{}: no sequences found", args.file);
-    }
+        let Some(sum) = seq_stats.summarize(args.top_n) else {
+            eprintln!("{filename}: no sequences found");
+            all_ok = false;
+            continue;
+        };
+        let [q1, q2, q3] = sum.quartiles;
 
-    let mut lengths: Vec<usize> = num_by_len.keys().copied().collect();
-    lengths.sort_unstable_by(|a, b| b.cmp(a));
-    let largest = lengths[0];
-    let smallest = lengths[lengths.len() - 1];
-
-    // Walk lengths from longest to shortest until we've seen N sequences.
-    // With fewer than N sequences, all of them are in the top N.
-    let mut seen = 0;
-    let mut top_n_len = smallest;
-    for len in &lengths {
-        seen += num_by_len[len];
-        if seen >= args.top_n {
-            top_n_len = *len;
-            break;
+        if args.tabular {
+            writeln!(
+                out,
+                "{filename}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{q1}\t{q2}\t{q3}\t{}\t{}\t{}\t{:.2}\t{}\t{}",
+                sum.format,
+                sum.num_seqs,
+                sum.total_len,
+                sum.min_len,
+                sum.avg_len,
+                sum.max_len,
+                sum.gaps,
+                sum.n50,
+                sum.n50_num,
+                sum.gc_pct,
+                sum.n,
+                sum.top_n_len,
+            )?;
+        } else {
+            banner(&mut out)?;
+            writeln!(out, "Num seqs: {}", sum.num_seqs)?;
+            writeln!(out, "Total residues: {}", sum.total_len)?;
+            writeln!(out, "Smallest: {}", sum.min_len)?;
+            writeln!(out, "Largest: {}", sum.max_len)?;
+            writeln!(out, "Average: {:.1}", sum.avg_len)?;
+            writeln!(out, "Top {}: {}", args.top_n, sum.top_n_len)?;
+            writeln!(out, "Q1: {q1}")?;
+            writeln!(out, "Q2: {q2}")?;
+            writeln!(out, "Q3: {q3}")?;
+            writeln!(out, "N50: {}", sum.n50)?;
+            writeln!(out, "N50 num: {}", sum.n50_num)?;
+            writeln!(out, "GC%: {:.2}", sum.gc_pct)?;
+            writeln!(out, "Ns: {}", sum.n)?;
+            writeln!(out, "Gaps: {}", sum.gaps)?;
         }
     }
-
-    writeln!(out, "Num seqs: {num_seqs}")?;
-    writeln!(out, "Total residues: {total_len}")?;
-    writeln!(out, "Smallest: {smallest}")?;
-    writeln!(out, "Largest: {largest}")?;
-    writeln!(out, "Average: {:.1}", total_len as f64 / num_seqs as f64)?;
-    writeln!(out, "Top {}: {top_n_len}", args.top_n)?;
     out.flush()?;
 
-    Ok(())
+    finish(all_ok)
 }
 
 // --------------------------------------------------
@@ -417,34 +666,125 @@ fn count(args: CountArgs) -> Result<()> {
 }
 
 // --------------------------------------------------
+/// Complement of a nucleotide, including IUPAC codes; case is kept
+fn complement(base: u8) -> u8 {
+    let comp = match base.to_ascii_uppercase() {
+        b'A' => b'T',
+        b'T' | b'U' => b'A',
+        b'C' => b'G',
+        b'G' => b'C',
+        b'R' => b'Y',
+        b'Y' => b'R',
+        b'K' => b'M',
+        b'M' => b'K',
+        b'B' => b'V',
+        b'V' => b'B',
+        b'D' => b'H',
+        b'H' => b'D',
+        // S, W, N and anything else are their own complement
+        other => other,
+    };
+    if base.is_ascii_lowercase() {
+        comp.to_ascii_lowercase()
+    } else {
+        comp
+    }
+}
+
+// --------------------------------------------------
+/// Write the reverse complement of `seq` into `buf`
+fn reverse_complement(seq: &[u8], buf: &mut Vec<u8>) {
+    buf.clear();
+    buf.extend(seq.iter().rev().map(|&b| complement(b)));
+}
+
+// --------------------------------------------------
+/// Turn a sequence with IUPAC codes into a regular expression,
+/// e.g., "TNT" becomes "T[ACGT]T"; case is kept
+fn iupac_to_regex(pattern: &str) -> Result<String> {
+    let mut regex = String::new();
+    for c in pattern.chars() {
+        let class = match c.to_ascii_uppercase() {
+            'A' => "A",
+            'C' => "C",
+            'G' => "G",
+            'T' => "T",
+            'U' => "U",
+            'R' => "[AG]",
+            'Y' => "[CT]",
+            'S' => "[CG]",
+            'W' => "[AT]",
+            'K' => "[GT]",
+            'M' => "[AC]",
+            'B' => "[CGT]",
+            'D' => "[AGT]",
+            'H' => "[ACT]",
+            'V' => "[ACG]",
+            'N' => "[ACGT]",
+            _ => bail!(r#"Invalid IUPAC code "{c}" in pattern "{pattern}""#),
+        };
+        if c.is_ascii_lowercase() {
+            regex.push_str(&class.to_ascii_lowercase());
+        } else {
+            regex.push_str(class);
+        }
+    }
+    Ok(regex)
+}
+
+// --------------------------------------------------
 fn grep(args: GrepArgs) -> Result<()> {
-    let pattern = RegexBuilder::new(&args.pattern)
+    let seq_only = args.both_strands || args.degenerate;
+    let part = match args.part {
+        None if seq_only => GrepRecordPart::Sequence,
+        None => GrepRecordPart::Head,
+        Some(GrepRecordPart::Sequence) => GrepRecordPart::Sequence,
+        Some(_) if seq_only => {
+            bail!("--both-strands and --degenerate only work with --part seq")
+        }
+        Some(part) => part,
+    };
+
+    let regex = if args.degenerate {
+        iupac_to_regex(&args.pattern)?
+    } else {
+        args.pattern.clone()
+    };
+    let pattern: Regex = RegexBuilder::new(&regex)
         .case_insensitive(args.insensitive)
         .build()
         .map_err(|_| anyhow!(r#"Invalid pattern "{}""#, args.pattern))?;
 
     let mut output = create_output(&args.output)?;
-    let mut head = String::new();
+    let mut head = Vec::new();
+    let mut rev = Vec::new();
     let mut all_ok = true;
 
     for filename in &args.files {
         all_ok &= for_each_record(filename, |rec| {
-            let search = match args.part {
+            let is_match = match part {
                 GrepRecordPart::Head => {
                     head.clear();
-                    head.push_str(rec.head());
-                    head.push_str(rec.des());
-                    head.as_str()
+                    head.extend_from_slice(rec.head().as_bytes());
+                    head.extend_from_slice(rec.des().as_bytes());
+                    pattern.is_match(&head)
                 }
-                GrepRecordPart::Sequence => rec.seq(),
+                GrepRecordPart::Sequence => {
+                    let seq = rec.seq().as_bytes();
+                    pattern.is_match(seq)
+                        || (args.both_strands && {
+                            reverse_complement(seq, &mut rev);
+                            pattern.is_match(&rev)
+                        })
+                }
                 GrepRecordPart::Quality if rec.is_fasta() => {
                     return Ok(ControlFlow::Continue(()));
                 }
-                GrepRecordPart::Quality => rec.qual(),
+                GrepRecordPart::Quality => pattern.is_match(rec.qual().as_bytes()),
             };
 
-            if pattern.is_match(search) ^ args.invert {
-                write_record(&mut output, rec)?;
+            if is_match ^ args.invert {
+                write_record(&mut output, rec, args.line_width)?;
             }
             Ok(ControlFlow::Continue(()))
         })?;

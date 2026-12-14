@@ -19,6 +19,12 @@ const IDS: &str = "tests/inputs/ids.txt";
 const EMPTY: &str = "tests/inputs/empty";
 const TRUNCATED: &str = "tests/inputs/truncated.fq";
 const NOT_FASTX: &str = "tests/inputs/not_fastx.txt";
+const HALVES: &str = "tests/inputs/halves.fa";
+const ODD: &str = "tests/inputs/odd.fa";
+const GAPS: &str = "tests/inputs/gaps.fa";
+const LOWER: &str = "tests/inputs/lower.fa";
+const IUPAC: &str = "tests/inputs/iupac.fa";
+const STRANDS: &str = "tests/inputs/strands.fa";
 const OUT_DFAM_ALU_FA: &str = "tests/outputs/dfam.alu.fa";
 const OUT_DFAM_ALU_I_FA: &str = "tests/outputs/dfam.alu.insensitive.fa";
 
@@ -524,13 +530,209 @@ fn headers_broken_pipe_is_quiet() -> Result<()> {
 // stats
 // ==================================================
 
+/// The default (non-tabular) summary, one line per statistic
+#[allow(clippy::too_many_arguments)]
+fn summary(
+    num: u64,
+    total: u64,
+    min: usize,
+    max: usize,
+    avg: &str,
+    top: (u64, usize),
+    quartiles: [&str; 3],
+    n50: (usize, u64),
+    gc: &str,
+    ns: u64,
+    gaps: u64,
+) -> String {
+    format!(
+        "Num seqs: {num}\nTotal residues: {total}\nSmallest: {min}\nLargest: {max}\n\
+         Average: {avg}\nTop {}: {}\nQ1: {}\nQ2: {}\nQ3: {}\nN50: {}\nN50 num: {}\n\
+         GC%: {gc}\nNs: {ns}\nGaps: {gaps}\n",
+        top.0, top.1, quartiles[0], quartiles[1], quartiles[2], n50.0, n50.1
+    )
+}
+
+const TABLE_HEADER: &str =
+    "file\tformat\tnum_seqs\tsum_len\tmin_len\tavg_len\tmax_len\t\
+                            Q1\tQ2\tQ3\tsum_gap\tN50\tN50_num\tGC(%)\tsum_n\ttop_100\n";
+
+// Expected values below were checked against `seqkit stats -a` (v2.14.0)
+
 #[test]
 fn stats_lens() -> Result<()> {
     // Lengths: 5, 25, 10, 40, 25
     assert_eq!(
         stdout_of(&["stats", LENS])?,
-        "Num seqs: 5\nTotal residues: 105\nSmallest: 5\nLargest: 40\nAverage: 21.0\nTop 100: 5\n"
+        summary(
+            5,
+            105,
+            5,
+            40,
+            "21.0",
+            (100, 5),
+            ["10", "25", "25"],
+            (25, 2),
+            "46.67",
+            0,
+            0
+        )
     );
+    Ok(())
+}
+
+#[test]
+fn stats_one() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["stats", ONE])?,
+        summary(
+            1,
+            262,
+            262,
+            262,
+            "262.0",
+            (100, 262),
+            ["262", "262", "262"],
+            (262, 1),
+            "44.27",
+            0,
+            0
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_dfam() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["stats", DFAM])?,
+        summary(
+            1393,
+            1785272,
+            34,
+            16306,
+            "1281.6",
+            (100, 4996),
+            ["361", "584", "1129"],
+            (3237, 155),
+            "46.02",
+            20205,
+            0
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_fastq() -> Result<()> {
+    // Lengths: 8, 4, 12, 6
+    assert_eq!(
+        stdout_of(&["stats", READS])?,
+        summary(
+            4,
+            30,
+            4,
+            12,
+            "7.5",
+            (100, 4),
+            ["5", "7", "10"],
+            (8, 2),
+            "40.00",
+            2,
+            0
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_quartiles_with_halves() -> Result<()> {
+    // Lengths 1, 2, 3, 4, 6, 10: the median is 3.5
+    assert_eq!(
+        stdout_of(&["stats", HALVES])?,
+        summary(
+            6,
+            26,
+            1,
+            10,
+            "4.3",
+            (100, 1),
+            ["2", "3.5", "6"],
+            (6, 2),
+            "50.00",
+            0,
+            0
+        )
+    );
+    // Lengths 2, 6, 9: Q3 is the median of 6 and 9
+    assert_eq!(
+        stdout_of(&["stats", ODD])?,
+        summary(
+            3,
+            17,
+            2,
+            9,
+            "5.7",
+            (100, 2),
+            ["4", "6", "7.5"],
+            (9, 1),
+            "47.06",
+            0,
+            0
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_gaps_and_ns() -> Result<()> {
+    // GGNN--.. : GC% counts against the full length, gaps and Ns included
+    assert_eq!(
+        stdout_of(&["stats", GAPS])?,
+        summary(
+            1,
+            8,
+            8,
+            8,
+            "8.0",
+            (100, 8),
+            ["8", "8", "8"],
+            (8, 1),
+            "25.00",
+            2,
+            4
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_lowercase_and_spaces() -> Result<()> {
+    // "ggccnnNN aattTT": lowercase counts for GC and N; a space is a gap
+    assert_eq!(
+        stdout_of(&["stats", LOWER])?,
+        summary(
+            1,
+            15,
+            15,
+            15,
+            "15.0",
+            (100, 15),
+            ["15", "15", "15"],
+            (15, 1),
+            "26.67",
+            4,
+            1
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_n50_dfam_ten() -> Result<()> {
+    let out = stdout_of(&["stats", "-t", "10", DFAM])?;
+    assert!(out.contains("\nTop 10: 8308\n"), "{out}");
+    assert!(out.contains("\nN50: 3237\nN50 num: 155\n"), "{out}");
     Ok(())
 }
 
@@ -539,10 +741,9 @@ fn stats_top_n_values() -> Result<()> {
     // Sorted descending: 40, 25, 25, 10, 5
     for (n, len) in [(1, 40), (2, 25), (3, 25), (4, 10), (5, 5), (6, 5)] {
         let out = stdout_of(&["stats", "-t", &n.to_string(), LENS])?;
-        assert_eq!(
-            out.lines().last().unwrap(),
-            format!("Top {n}: {len}"),
-            "top {n}"
+        assert!(
+            out.contains(&format!("\nTop {n}: {len}\n")),
+            "top {n}: {out}"
         );
     }
     Ok(())
@@ -551,7 +752,7 @@ fn stats_top_n_values() -> Result<()> {
 #[test]
 fn stats_top_n_long_flag() -> Result<()> {
     let out = stdout_of(&["stats", "--top-n", "1", LENS])?;
-    assert!(out.ends_with("Top 1: 40\n"));
+    assert!(out.contains("\nTop 1: 40\n"));
     Ok(())
 }
 
@@ -563,33 +764,16 @@ fn stats_top_n_zero_rejected() -> Result<()> {
 
 #[test]
 fn stats_small_file_still_reports_top_n() -> Result<()> {
-    // Fewer than 100 sequences used to leave the "Top" line out
-    assert_eq!(
-        stdout_of(&["stats", ONE])?,
-        "Num seqs: 1\nTotal residues: 262\nSmallest: 262\nLargest: 262\nAverage: 262.0\nTop 100: 262\n"
-    );
+    // Fewer than 100 sequences: all of them are in the top 100
+    assert!(stdout_of(&["stats", ONE])?.contains("\nTop 100: 262\n"));
     Ok(())
 }
 
 #[test]
-fn stats_dfam() -> Result<()> {
-    // Checked independently with awk
-    assert_eq!(
-        stdout_of(&["stats", DFAM])?,
-        "Num seqs: 1393\nTotal residues: 1785272\nSmallest: 34\nLargest: 16306\nAverage: 1281.6\nTop 100: 4996\n"
-    );
-    let out = stdout_of(&["stats", "-t", "10", DFAM])?;
-    assert!(out.ends_with("Top 10: 8308\n"), "{out}");
-    Ok(())
-}
-
-#[test]
-fn stats_fastq() -> Result<()> {
-    // Lengths: 8, 4, 12, 6
-    assert_eq!(
-        stdout_of(&["stats", READS])?,
-        "Num seqs: 4\nTotal residues: 30\nSmallest: 4\nLargest: 12\nAverage: 7.5\nTop 100: 4\n"
-    );
+fn stats_total_residues_dfam() -> Result<()> {
+    // Matches `esl-seqstat`: Total # residues: 1785272
+    let out = stdout_of(&["stats", DFAM])?;
+    assert!(out.contains("\nTotal residues: 1785272\n"), "{out}");
     Ok(())
 }
 
@@ -610,12 +794,42 @@ fn stats_stdin() -> Result<()> {
 }
 
 #[test]
+fn stats_multiple_files_have_banners() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["stats", LENS, ONE])?,
+        format!(
+            "==> {LENS} <==\n{}==> {ONE} <==\n{}",
+            stdout_of(&["stats", LENS])?,
+            stdout_of(&["stats", ONE])?
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_single_file_has_no_banner() -> Result<()> {
+    assert!(!stdout_of(&["stats", LENS])?.contains("==>"));
+    Ok(())
+}
+
+#[test]
 fn stats_empty_file_fails() -> Result<()> {
     cmd()
         .args(["stats", EMPTY])
         .assert()
         .failure()
         .stdout("")
+        .stderr(format!("{EMPTY}: no sequences found\n"));
+    Ok(())
+}
+
+#[test]
+fn stats_empty_file_does_not_stop_others() -> Result<()> {
+    cmd()
+        .args(["stats", EMPTY, ONE])
+        .assert()
+        .failure()
+        .stdout(format!("==> {ONE} <==\n{}", stdout_of(&["stats", ONE])?))
         .stderr(format!("{EMPTY}: no sequences found\n"));
     Ok(())
 }
@@ -633,6 +847,18 @@ fn stats_missing_file_fails() -> Result<()> {
 }
 
 #[test]
+fn stats_missing_file_does_not_stop_others() -> Result<()> {
+    let bad = gen_nonexistent_file();
+    cmd()
+        .args(["stats", &bad, ONE])
+        .assert()
+        .failure()
+        .stdout(format!("==> {ONE} <==\n{}", stdout_of(&["stats", ONE])?))
+        .stderr(predicate::str::contains(&bad));
+    Ok(())
+}
+
+#[test]
 fn stats_truncated_file_fails_without_partial_stats() -> Result<()> {
     cmd()
         .args(["stats", TRUNCATED])
@@ -640,6 +866,193 @@ fn stats_truncated_file_fails_without_partial_stats() -> Result<()> {
         .failure()
         .stdout("");
     Ok(())
+}
+
+// --------------------------------------------------
+// stats -T
+
+#[test]
+fn stats_tabular_one_file() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["stats", "-T", LENS])?,
+        format!(
+            "{TABLE_HEADER}{LENS}\tFASTA\t5\t105\t5\t21.0\t40\t10\t25\t25\t0\t25\t2\t46.67\t0\t5\n"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_tabular_many_files() -> Result<()> {
+    let out =
+        stdout_of(&["stats", "--tabular", DFAM, READS, HALVES, ODD, GAPS, LOWER])?;
+    let expected = [
+        format!("{DFAM}\tFASTA\t1393\t1785272\t34\t1281.6\t16306\t361\t584\t1129\t0\t3237\t155\t46.02\t20205\t4996"),
+        format!("{READS}\tFASTQ\t4\t30\t4\t7.5\t12\t5\t7\t10\t0\t8\t2\t40.00\t2\t4"),
+        format!("{HALVES}\tFASTA\t6\t26\t1\t4.3\t10\t2\t3.5\t6\t0\t6\t2\t50.00\t0\t1"),
+        format!("{ODD}\tFASTA\t3\t17\t2\t5.7\t9\t4\t6\t7.5\t0\t9\t1\t47.06\t0\t2"),
+        format!("{GAPS}\tFASTA\t1\t8\t8\t8.0\t8\t8\t8\t8\t4\t8\t1\t25.00\t2\t8"),
+        format!("{LOWER}\tFASTA\t1\t15\t15\t15.0\t15\t15\t15\t15\t1\t15\t1\t26.67\t4\t15"),
+    ];
+    assert_eq!(out, format!("{TABLE_HEADER}{}\n", expected.join("\n")));
+    Ok(())
+}
+
+#[test]
+fn stats_tabular_columns_line_up() -> Result<()> {
+    let out = stdout_of(&["stats", "-T", DFAM, LENS, READS])?;
+    for line in out.lines() {
+        assert_eq!(line.split('\t').count(), 16, "{line}");
+    }
+    Ok(())
+}
+
+#[test]
+fn stats_tabular_top_n_header() -> Result<()> {
+    let out = stdout_of(&["stats", "-T", "-t", "10", DFAM])?;
+    let mut lines = out.lines();
+    assert!(lines.next().unwrap().ends_with("\ttop_10"));
+    assert!(lines.next().unwrap().ends_with("\t8308"));
+    Ok(())
+}
+
+#[test]
+fn stats_tabular_has_no_banners() -> Result<()> {
+    assert!(!stdout_of(&["stats", "-T", LENS, ONE])?.contains("==>"));
+    Ok(())
+}
+
+#[test]
+fn stats_tabular_stdin() -> Result<()> {
+    let input = fs::read_to_string(LENS)?;
+    let out = stdout_of_stdin(&["stats", "-T"], &input)?;
+    assert!(
+        out.lines().nth(1).unwrap().starts_with("-\tFASTA\t5\t"),
+        "{out}"
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_tabular_bad_files_skipped() -> Result<()> {
+    let bad = gen_nonexistent_file();
+    let output = cmd().args(["stats", "-T", &bad, EMPTY, LENS]).output()?;
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout)?;
+    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+    assert!(stdout.lines().nth(1).unwrap().starts_with(LENS));
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains(&bad) && stderr.contains("no sequences found"));
+    Ok(())
+}
+
+#[test]
+fn stats_tabular_and_all_conflict() -> Result<()> {
+    cmd()
+        .args(["stats", "-T", "-a", LENS])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"));
+    Ok(())
+}
+
+// --------------------------------------------------
+// stats -a
+
+#[test]
+fn stats_all_lens() -> Result<()> {
+    let summary = stdout_of(&["stats", LENS])?;
+    let expected = format!("s1\t5\ns2\t25\ns3\t10\ns4\t40\ns5\t25\n{summary}");
+    assert_eq!(stdout_of(&["stats", "-a", LENS])?, expected);
+    assert_eq!(stdout_of(&["stats", "--all", LENS])?, expected);
+    Ok(())
+}
+
+#[test]
+fn stats_all_fastq() -> Result<()> {
+    let out = stdout_of(&["stats", "-a", READS])?;
+    assert!(
+        out.starts_with("read1\t8\nread2\t4\nread3\t12\nread4\t6\nNum seqs: 4\n"),
+        "{out}"
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_all_with_top_n() -> Result<()> {
+    let out = stdout_of(&["stats", "-a", "-t", "1", LENS])?;
+    assert!(out.starts_with("s1\t5\n"));
+    assert!(out.contains("\nTop 1: 40\n"));
+    Ok(())
+}
+
+#[test]
+fn stats_all_dfam_lengths() -> Result<()> {
+    // One tab-separated line per sequence; the lengths sum to the total
+    let out = stdout_of(&["stats", "-a", DFAM])?;
+    let per_seq: Vec<&str> = out.lines().filter(|l| l.contains('\t')).collect();
+    assert_eq!(per_seq.len(), 1393);
+    assert_eq!(per_seq[0], "DF000000001.4\t262");
+    assert_eq!(per_seq[1], "DF000000002.4\t311");
+    let total: usize = per_seq
+        .iter()
+        .map(|l| l.split('\t').nth(1).unwrap().parse::<usize>().unwrap())
+        .sum();
+    assert_eq!(total, 1785272);
+    Ok(())
+}
+
+#[test]
+fn stats_all_multiple_files() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["stats", "-a", ODD, ONE])?,
+        format!(
+            "==> {ODD} <==\n{}==> {ONE} <==\n{}",
+            stdout_of(&["stats", "-a", ODD])?,
+            stdout_of(&["stats", "-a", ONE])?
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_all_stdin() -> Result<()> {
+    let input = fs::read_to_string(LENS)?;
+    assert_eq!(
+        stdout_of_stdin(&["stats", "-a"], &input)?,
+        stdout_of(&["stats", "-a", LENS])?
+    );
+    Ok(())
+}
+
+#[test]
+fn stats_all_empty_file_fails() -> Result<()> {
+    cmd()
+        .args(["stats", "-a", EMPTY])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(format!("{EMPTY}: no sequences found\n"));
+    Ok(())
+}
+
+#[test]
+fn stats_all_truncated_shows_no_summary() -> Result<()> {
+    // The complete record before the truncation is listed, but no summary
+    cmd()
+        .args(["stats", "-a", TRUNCATED])
+        .assert()
+        .failure()
+        .stdout("r1\t4\n");
+    Ok(())
+}
+
+#[test]
+fn stats_all_broken_pipe_is_quiet() -> Result<()> {
+    let big = NamedTempFile::new()?;
+    let dfam = fs::read(DFAM)?;
+    fs::write(big.path(), dfam.repeat(10))?;
+    assert_quiet_on_broken_pipe(&["stats", "-a", big.path().to_str().unwrap()])
 }
 
 // ==================================================
@@ -975,6 +1388,124 @@ fn filter_broken_pipe_is_quiet() -> Result<()> {
     assert_quiet_on_broken_pipe(&["filter", DFAM])
 }
 
+// --------------------------------------------------
+// -w (filter and grep share the record writer)
+
+#[test]
+fn filter_line_width() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["filter", "-w", "10", LENS])?,
+        ">s1 short one\nACGTA\n\
+         >s2 medium, two lines\nACGTACGTAC\nGTACGTACGT\nGGGGG\n\
+         >s3\nTTTTTTTTTT\n\
+         >s4 long seq\nAAAAAAAAAA\nAAAAAAAAAA\nCCCCCCCCCC\nCCCCCCCCCC\n\
+         >s5 another medium\nACGTACGTAC\nGTACGTACGT\nACGTA\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn filter_line_width_long_flag() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["filter", "--line-width", "10", LENS])?,
+        stdout_of(&["filter", "-w", "10", LENS])?
+    );
+    Ok(())
+}
+
+#[test]
+fn filter_line_width_zero_is_one_line() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["filter", "-w", "0", LENS])?,
+        stdout_of(&["filter", LENS])?
+    );
+    Ok(())
+}
+
+#[test]
+fn filter_line_width_one() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["filter", "-w", "1", "-i", "s1", LENS])?,
+        ">s1 short one\nA\nC\nG\nT\nA\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn filter_line_width_wider_than_sequence() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["filter", "-w", "1000", LENS])?,
+        stdout_of(&["filter", LENS])?
+    );
+    Ok(())
+}
+
+#[test]
+fn filter_line_width_60_matches_input() -> Result<()> {
+    // one.fa is wrapped at 60 already (it ends with a blank line,
+    // which isn't part of the record)
+    let expected = format!("{}\n", fs::read_to_string(ONE)?.trim_end());
+    assert_eq!(stdout_of(&["filter", "-w", "60", ONE])?, expected);
+    Ok(())
+}
+
+#[test]
+fn filter_line_width_roundtrip() -> Result<()> {
+    // Wrapped output reads back to the same records
+    let wrapped = stdout_of(&["filter", "-w", "7", DFAM])?;
+    assert_eq!(
+        stdout_of_stdin(&["filter"], &wrapped)?,
+        stdout_of(&["filter", DFAM])?
+    );
+    Ok(())
+}
+
+#[test]
+fn filter_line_width_does_not_wrap_fastq() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["filter", "-w", "3", READS])?,
+        fs::read_to_string(READS)?
+    );
+    Ok(())
+}
+
+#[test]
+fn filter_line_width_outfile() -> Result<()> {
+    assert_eq!(
+        outfile_of(&["filter", "-w", "10", LENS])?,
+        stdout_of(&["filter", "-w", "10", LENS])?
+    );
+    Ok(())
+}
+
+#[test]
+fn filter_line_width_bad_value() -> Result<()> {
+    cmd().args(["filter", "-w", "-1", LENS]).assert().failure();
+    cmd().args(["filter", "-w", "x", LENS]).assert().failure();
+    Ok(())
+}
+
+#[test]
+fn grep_line_width() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["grep", "-w", "20", "s4", LENS])?,
+        ">s4 long seq\nAAAAAAAAAAAAAAAAAAAA\nCCCCCCCCCCCCCCCCCCCC\n"
+    );
+    assert_eq!(
+        stdout_of(&["grep", "--line-width", "10", ".", LENS])?,
+        stdout_of(&["filter", "-w", "10", LENS])?
+    );
+    Ok(())
+}
+
+#[test]
+fn grep_line_width_60_matches_input() -> Result<()> {
+    // dfam.fa is wrapped at 60, so -w 60 reproduces the record exactly
+    let out = stdout_of(&["grep", "-w", "60", "DF000000001.4", DFAM])?;
+    assert_eq!(out, format!("{}\n", fs::read_to_string(ONE)?.trim_end()));
+    Ok(())
+}
+
 // ==================================================
 // grep
 // ==================================================
@@ -1269,97 +1800,245 @@ fn filter_ids_long_flag_still_works() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn stats_total_residues_dfam() -> Result<()> {
-    // Matches `esl-seqstat`: Total # residues: 1785272
-    let out = stdout_of(&["stats", DFAM])?;
-    assert!(out.contains("\nTotal residues: 1785272\n"), "{out}");
-    Ok(())
+// --------------------------------------------------
+// grep -b (both strands)
+
+/// IDs of the records in `fasta`, in order
+fn ids(fasta: &str) -> Vec<&str> {
+    fasta
+        .lines()
+        .filter_map(|l| l.strip_prefix('>'))
+        .map(|h| h.split_whitespace().next().unwrap_or(""))
+        .collect()
 }
 
 #[test]
-fn stats_all_lens() -> Result<()> {
-    let summary = stdout_of(&["stats", LENS])?;
-    let expected = format!("s1\t5\ns2\t25\ns3\t10\ns4\t40\ns5\t25\n{summary}");
-    assert_eq!(stdout_of(&["stats", "-a", LENS])?, expected);
-    assert_eq!(stdout_of(&["stats", "--all", LENS])?, expected);
-    Ok(())
-}
-
-#[test]
-fn stats_all_fastq() -> Result<()> {
-    let out = stdout_of(&["stats", "-a", READS])?;
-    assert!(
-        out.starts_with("read1\t8\nread2\t4\nread3\t12\nread4\t6\nNum seqs: 4\n"),
-        "{out}"
-    );
-    Ok(())
-}
-
-#[test]
-fn stats_all_with_top_n() -> Result<()> {
-    let out = stdout_of(&["stats", "-a", "-t", "1", LENS])?;
-    assert!(out.starts_with("s1\t5\n"));
-    assert!(out.ends_with("Top 1: 40\n"));
-    Ok(())
-}
-
-#[test]
-fn stats_all_dfam_lengths() -> Result<()> {
-    // One tab-separated line per sequence; the lengths sum to the total
-    let out = stdout_of(&["stats", "-a", DFAM])?;
-    let per_seq: Vec<&str> = out.lines().filter(|l| l.contains('\t')).collect();
-    assert_eq!(per_seq.len(), 1393);
-    assert_eq!(per_seq[0], "DF000000001.4\t262");
-    assert_eq!(per_seq[1], "DF000000002.4\t311");
-    let total: usize = per_seq
-        .iter()
-        .map(|l| l.split('\t').nth(1).unwrap().parse::<usize>().unwrap())
-        .sum();
-    assert_eq!(total, 1785272);
-    Ok(())
-}
-
-#[test]
-fn stats_all_stdin() -> Result<()> {
-    let input = fs::read_to_string(LENS)?;
+fn grep_forward_strand_only_by_default() -> Result<()> {
+    // strands.fa: "rev" is TTTGTTT, whose reverse complement is AAACAAA
     assert_eq!(
-        stdout_of_stdin(&["stats", "-a"], &input)?,
-        stdout_of(&["stats", "-a", LENS])?
+        ids(&stdout_of(&["grep", "-p", "seq", "ACA", STRANDS])?),
+        ["acg"]
     );
     Ok(())
 }
 
 #[test]
-fn stats_all_empty_file_fails() -> Result<()> {
-    cmd()
-        .args(["stats", "-a", EMPTY])
-        .assert()
-        .failure()
-        .stdout("")
-        .stderr(format!("{EMPTY}: no sequences found\n"));
+fn grep_both_strands() -> Result<()> {
+    assert_eq!(
+        ids(&stdout_of(&["grep", "-b", "ACA", STRANDS])?),
+        ["acg", "rev"]
+    );
+    assert_eq!(
+        ids(&stdout_of(&["grep", "--both-strands", "ACA", STRANDS])?),
+        ["acg", "rev"]
+    );
     Ok(())
 }
 
 #[test]
-fn stats_all_truncated_shows_no_summary() -> Result<()> {
-    // The complete record before the truncation is listed, but no summary
-    cmd()
-        .args(["stats", "-a", TRUNCATED])
-        .assert()
-        .failure()
-        .stdout("r1\t4\n");
+fn grep_both_strands_implies_seq() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["grep", "-b", "ACA", STRANDS])?,
+        stdout_of(&["grep", "-b", "-p", "seq", "ACA", STRANDS])?
+    );
     Ok(())
 }
 
 #[test]
-fn stats_all_broken_pipe_is_quiet() -> Result<()> {
-    let big = NamedTempFile::new()?;
-    let dfam = fs::read(DFAM)?;
-    let mut data = Vec::new();
-    for _ in 0..10 {
-        data.extend_from_slice(&dfam);
+fn grep_both_strands_regex_applies_to_reverse_complement() -> Result<()> {
+    // Same as `seqkit grep -s -r -p '^AAAC'`
+    assert_eq!(
+        ids(&stdout_of(&["grep", "-b", "^AAAC", STRANDS])?),
+        ["acg", "rev"]
+    );
+    Ok(())
+}
+
+#[test]
+fn grep_both_strands_insensitive() -> Result<()> {
+    assert_eq!(
+        ids(&stdout_of(&["grep", "-b", "-i", "ACA", STRANDS])?),
+        ["acg", "low", "rev"]
+    );
+    Ok(())
+}
+
+#[test]
+fn grep_both_strands_keeps_case_in_reverse_complement() -> Result<()> {
+    // aaacaaa reverses to tttgttt, still lowercase
+    assert_eq!(ids(&stdout_of(&["grep", "-b", "tttg", STRANDS])?), ["low"]);
+    Ok(())
+}
+
+#[test]
+fn grep_both_strands_iupac_complement() -> Result<()> {
+    // AAARAAA reverse-complements to TTTYTTT
+    assert_eq!(ids(&stdout_of(&["grep", "-b", "TYT", STRANDS])?), ["r"]);
+    Ok(())
+}
+
+#[test]
+fn grep_both_strands_invert() -> Result<()> {
+    assert_eq!(
+        ids(&stdout_of(&["grep", "-b", "-v", "ACA", STRANDS])?),
+        ["lit", "r", "low"]
+    );
+    Ok(())
+}
+
+#[test]
+fn grep_both_strands_dfam() -> Result<()> {
+    // Counts checked against `seqkit grep -s -p PATTERN`
+    for (pattern, forward, both) in [
+        ("TTTTTTTTTTTTTTTTTTTT", 0, 50),
+        ("CTGGGATTACAGGCGTG", 0, 41),
+        ("CACGCCTGTAATCCCAG", 41, 41),
+    ] {
+        let fwd = stdout_of(&["grep", "-p", "seq", pattern, DFAM])?;
+        assert_eq!(ids(&fwd).len(), forward, "{pattern} forward");
+        let out = stdout_of(&["grep", "-b", pattern, DFAM])?;
+        assert_eq!(ids(&out).len(), both, "{pattern} both");
     }
-    fs::write(big.path(), data)?;
-    assert_quiet_on_broken_pipe(&["stats", "-a", big.path().to_str().unwrap()])
+    Ok(())
+}
+
+#[test]
+fn grep_both_strands_fastq() -> Result<()> {
+    // read4 is TTTTTT; its reverse complement is AAAAAA
+    assert_eq!(stdout_of(&["grep", "-b", "AAAAAA", READS])?, READ4);
+    Ok(())
+}
+
+#[test]
+fn grep_both_strands_with_head_part_dies() -> Result<()> {
+    cmd()
+        .args(["grep", "-b", "-p", "head", "x", LENS])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("only work with --part seq"));
+    cmd()
+        .args(["grep", "-b", "-p", "qual", "x", READS])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("only work with --part seq"));
+    Ok(())
+}
+
+// --------------------------------------------------
+// grep -d (IUPAC)
+
+#[test]
+fn grep_degenerate() -> Result<()> {
+    // iupac.fa records: n CCTNTCC, c CCTCTCC, r CCTRTCC, a CCTATCC,
+    // g CCTGTCC, low ccttcc, lowc cctctcc. Same results as `seqkit grep -s -d -P`
+    for (pattern, expected) in [
+        ("TNT", vec!["c", "a", "g"]),
+        ("TRT", vec!["a", "g"]),
+        ("TYT", vec!["c"]),
+        ("TCT", vec!["c"]),
+        ("TBT", vec!["c", "g"]),
+        ("TVT", vec!["c", "a", "g"]),
+    ] {
+        assert_eq!(
+            ids(&stdout_of(&["grep", "-d", pattern, IUPAC])?),
+            expected,
+            "{pattern}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn grep_degenerate_long_flag() -> Result<()> {
+    assert_eq!(
+        stdout_of(&["grep", "--degenerate", "TNT", IUPAC])?,
+        stdout_of(&["grep", "-d", "TNT", IUPAC])?
+    );
+    Ok(())
+}
+
+#[test]
+fn grep_degenerate_n_does_not_match_n_in_sequence() -> Result<()> {
+    // Like seqkit, the code expands only in the pattern
+    assert!(!ids(&stdout_of(&["grep", "-d", "TNT", IUPAC])?).contains(&"n"));
+    Ok(())
+}
+
+#[test]
+fn grep_without_degenerate_is_literal_regex() -> Result<()> {
+    assert_eq!(
+        ids(&stdout_of(&["grep", "-p", "seq", "TNT", IUPAC])?),
+        ["n"]
+    );
+    Ok(())
+}
+
+#[test]
+fn grep_degenerate_insensitive() -> Result<()> {
+    assert_eq!(
+        ids(&stdout_of(&["grep", "-d", "-i", "TNT", IUPAC])?),
+        ["c", "a", "g", "lowc"]
+    );
+    Ok(())
+}
+
+#[test]
+fn grep_degenerate_lowercase_pattern() -> Result<()> {
+    // A lowercase pattern matches lowercase sequence
+    assert_eq!(ids(&stdout_of(&["grep", "-d", "tnt", IUPAC])?), ["lowc"]);
+    Ok(())
+}
+
+#[test]
+fn grep_degenerate_regex_characters_rejected() -> Result<()> {
+    for pattern in ["T.T", "T[AC]T", "^TNT", "T*"] {
+        cmd()
+            .args(["grep", "-d", pattern, IUPAC])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Invalid IUPAC code"));
+    }
+    Ok(())
+}
+
+#[test]
+fn grep_degenerate_invert() -> Result<()> {
+    assert_eq!(
+        ids(&stdout_of(&["grep", "-d", "-v", "TRT", IUPAC])?),
+        ["n", "c", "r", "low", "lowc"]
+    );
+    Ok(())
+}
+
+#[test]
+fn grep_degenerate_both_strands_dfam() -> Result<()> {
+    // Counts checked against `seqkit grep -s -d [-P] -p PATTERN`
+    for (pattern, forward, both) in [
+        ("GGNCGG", 588, 772),
+        ("CANNTG", 1108, 1108),
+        ("TGAYNNNNNNNNNTGA", 141, 276),
+        ("RRYYRR", 1342, 1372),
+    ] {
+        assert_eq!(
+            ids(&stdout_of(&["grep", "-d", pattern, DFAM])?).len(),
+            forward,
+            "{pattern}"
+        );
+        assert_eq!(
+            ids(&stdout_of(&["grep", "-d", "-b", pattern, DFAM])?).len(),
+            both,
+            "{pattern} -b"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn grep_degenerate_with_head_part_dies() -> Result<()> {
+    cmd()
+        .args(["grep", "-d", "-p", "head", "TNT", IUPAC])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("only work with --part seq"));
+    Ok(())
 }
